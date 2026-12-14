@@ -1,0 +1,92 @@
+# Shadow Lantern node workload: one pod, one container per program.
+# One pod because the programs talk over 127.0.0.1 (UDP 5005 and 5006), and
+# containers in a pod share that loopback. Separate pods would not.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lantern
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lantern
+  namespace: lantern
+---
+# Lets the pod run privileged, which it needs to open the camera and serial devices.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lantern-privileged
+  namespace: lantern
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:openshift:scc:privileged
+subjects:
+  - kind: ServiceAccount
+    name: lantern
+    namespace: lantern
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lantern-node
+  namespace: lantern
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate            # two copies cannot share one camera or one radio
+  selector:
+    matchLabels: {app: lantern-node}
+  template:
+    metadata:
+      labels: {app: lantern-node}
+    spec:
+      serviceAccountName: lantern
+      containers:
+        - name: fusion
+          image: quay.io/rh-ee-soanders/lantern-app:0.1
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "lantern_fusion.py",
+                    "--camera", "/host/dev/video0",
+                    "--reference", "/var/lib/lantern/lantern_reference.npz"]
+          securityContext: {privileged: true}
+          volumeMounts:
+            - {name: settings, mountPath: /etc/lantern, readOnly: true}
+            - {name: data, mountPath: /var/lib/lantern, readOnly: true}
+            - {name: dev, mountPath: /host/dev}
+
+        - name: comms
+          image: quay.io/rh-ee-soanders/lantern-app:0.1
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "lantern_comms.py", "--port", "/host/dev/xbee"]
+          securityContext: {privileged: true}
+          volumeMounts:
+            - {name: settings, mountPath: /etc/lantern, readOnly: true}
+            - {name: dev, mountPath: /host/dev}
+
+        # Spectrometer reader: move your existing spectral container in here so
+        # it can reach fusion on 127.0.0.1:5005. Fill in its image and command.
+        # - name: spectro
+        #   image: quay.io/rh-ee-soanders/<spectral-app>:<tag>
+        #   command: ["python3", "<reader>.py", "--port", "/host/dev/spectro"]
+        #   securityContext: {privileged: true}
+        #   volumeMounts:
+        #     - {name: dev, mountPath: /host/dev}
+
+      volumes:
+        # The directory, not the file: lantern_mode.sh replaces the file when it
+        # edits it, and a single-file mount would keep showing the old copy.
+        - name: settings
+          hostPath: {path: /etc/lantern, type: Directory}
+        # Reference bank. Lives on the host so a rebuilt bank needs no new image.
+        - name: data
+          hostPath: {path: /var/lib/lantern, type: Directory}
+        # All of /dev, so a camera or radio plugged in after start still appears
+        # and a missing device cannot block the pod from starting.
+        - name: dev
+          hostPath: {path: /dev, type: Directory}

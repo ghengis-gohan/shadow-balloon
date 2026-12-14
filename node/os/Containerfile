@@ -1,0 +1,133 @@
+# lantern-node — canonical, from-scratch Containerfile for the Shadow Lantern node image.
+# RHEL 9.8 image mode on the NVIDIA JetPack base + MicroShift + FIPS + Wi-Fi (Intel AX200) + Lantern files.
+#
+# 0.5 adds: git, a snapshot of this repo at /usr/share/lantern/repo, GitHub-over-443 ssh config,
+#           the lantern settings file + mode script, and build-time checks for the camera driver and podman.
+#
+# Build context = repo root (COPY paths below are relative to it):
+#   lantern/
+#     .git/                 cloned into the image (committed files only; commit before you build)
+#     node/os/files/        tree mirrored onto /  (udev, greenboot, kargs.d, systemd unit, tmpfiles, lantern.env)
+#     node/manifests/       MicroShift kustomization baked into the image
+#
+# Build on the Jetson (Ubuntu, so no host entitlement) with the activation key as build secrets:
+#   echo -n "<org-id>"   > ~/rhsm_org ; echo -n "<activation-key>" > ~/rhsm_key ; chmod 600 ~/rhsm_*
+#   sudo podman build \
+#        --secret id=rhsm_org,src=$HOME/rhsm_org --secret id=rhsm_key,src=$HOME/rhsm_key \
+#        -t quay.io/rh-ee-soanders/lantern-node:0.5-fips -f node/os/Containerfile .
+#   sudo podman push quay.io/rh-ee-soanders/lantern-node:0.5-fips
+# On a registered RHEL build host the --secret flags are still fine; register simply succeeds again.
+# Then on the node:   sudo bootc switch quay.io/rh-ee-soanders/lantern-node:0.5-fips && sudo reboot
+#
+# Deliberately NOT here:
+#   - pull secret / Quay auth  -> kickstart %post writes /etc/crio/openshift-pull-secret and /etc/ostree/auth.json
+#   - users, ssh keys, Wi-Fi SSID -> kickstart
+#   - the app image            -> pulled by MicroShift from Quay on first boot (embedding it is a later task)
+#   - Python packages          -> they live in the lantern-app container image, never on the host
+#   - the ONNX model and bank  -> built on the node after first boot, into /var/lib/lantern
+
+ARG BASE=registry.redhat.io/nvidia/nvidia-jetpack-for-rhel9:9.8_6.2.3
+FROM ${BASE}
+
+ARG OCP_VER=4.22
+ARG ARCH=aarch64
+ARG REPO_URL=git@github.com:ghengis-gohan/shadow-balloon.git
+
+# ---------------------------------------------------------------------------------------------------
+# 1. Packages. One RUN: register -> enable repos -> install -> clean -> unregister, so no subscription
+#    identity or dnf cache survives into the layer.
+#    microshift, microshift-greenboot : the Kubernetes and its boot health checks (rhocp + fast-datapath repos)
+#    iwl7260-firmware                 : Intel AX200 ucode on this base's firmware packaging (iwlwifi-cc-a0-*)
+#    NetworkManager-wifi, wpa_supplicant, wireless-regdb, iw : Wi-Fi userspace + regulatory db + diagnostics
+#    NetworkManager-tui               : nmtui on the console when there is no SSH yet
+#    git-core                         : git without the Perl extras; clone/pull/push on the node
+#    usbutils                         : lsusb, to see whether the camera, XBee and spectrometer enumerated
+# ---------------------------------------------------------------------------------------------------
+RUN --mount=type=secret,id=rhsm_org --mount=type=secret,id=rhsm_key \
+    subscription-manager register \
+        --org="$(cat /run/secrets/rhsm_org)" --activationkey="$(cat /run/secrets/rhsm_key)" --name=lantern-node-build && \
+    subscription-manager repos \
+        --enable rhocp-${OCP_VER}-for-rhel-9-${ARCH}-rpms \
+        --enable fast-datapath-for-rhel-9-${ARCH}-rpms && \
+    dnf install -y \
+        microshift microshift-greenboot \
+        iwl7260-firmware NetworkManager-wifi wpa_supplicant wireless-regdb iw NetworkManager-tui \
+        git-core usbutils && \
+    dnf clean all && rm -rf /var/cache/dnf /var/lib/dnf/history* ; \
+    subscription-manager unregister ; subscription-manager clean
+
+# ---------------------------------------------------------------------------------------------------
+# 2. Lantern files onto the root, and the workload manifests MicroShift applies on every boot.
+#    node/os/files/ contains:
+#      etc/udev/rules.d/99-lantern.rules                      /dev/spectro, /dev/xbee stable names
+#      etc/greenboot/check/required.d/50_lantern_check.sh     lantern pod must be Ready or the boot rolls back
+#      etc/systemd/system/microshift-make-rshared.service     ConditionVirtualization=container; inert on metal
+#      etc/lantern/lantern.env                                node settings, edited by lantern_mode.sh
+#      etc/ssh/ssh_config.d/10-github-443.conf                GitHub SSH over 443 (port 22 is blocked on some networks)
+#      etc/gitconfig                                          marks the baked-in repo as safe to clone from
+#      usr/bin/lantern_mode.sh                                demo | live | xbee on|off | status
+#      usr/lib/bootc/kargs.d/01-fips.toml                     kargs = ["fips=1"]
+#      usr/lib/tmpfiles.d/lantern.conf                        creates /var/telemetry at boot (bootc-clean way)
+#      usr/lib/tmpfiles.d/lantern-app.conf                    creates /var/lib/lantern (model + reference bank)
+# ---------------------------------------------------------------------------------------------------
+COPY os/files/ /
+COPY manifests/ /etc/microshift/manifests/
+
+# ---------------------------------------------------------------------------------------------------
+# 3. The repo, cloned from the build context's own .git. No network and no credentials in the build,
+#    and only committed files come across (no ISOs, secrets or anything else in .gitignore).
+#    It goes under /usr because on a bootc system /usr is what `bootc switch` replaces; anything an
+#    image puts in /var is only laid down at first install and would not arrive on a switch.
+#    /usr is read-only on the node, so this copy is a reference snapshot. For a working copy:
+#        git clone /usr/share/lantern/repo ~/shadow-balloon
+#        git -C ~/shadow-balloon remote set-url origin <REPO_URL>
+#    On an SELinux build host, add ",z" to the mount options.
+# ---------------------------------------------------------------------------------------------------
+RUN --mount=type=bind,source=.git,target=/run/src.git,ro \
+    git -c safe.directory='*' clone --no-hardlinks /run/src.git /usr/share/lantern/repo && \
+    git -C /usr/share/lantern/repo remote set-url origin "${REPO_URL}" && \
+    git -C /usr/share/lantern/repo log -1 --format='%H %cI %s' > /usr/share/lantern/BUILD_COMMIT
+
+# ---------------------------------------------------------------------------------------------------
+# 4. System configuration. All of these only write files/symlinks: no live systemd or firewalld needed.
+#    FIPS       : crypto policy to match the fips=1 karg (FIPS dracut module is already in the base initramfs)
+#    greenboot  : our check must be executable or greenboot ignores it silently
+#    systemd    : enable (symlinks only; never daemon-reload/start/unmask in a build)
+#    firewalld  : MicroShift's trusted sources, for when the host firewall is on (the demo kickstart turns it off)
+# ---------------------------------------------------------------------------------------------------
+RUN update-crypto-policies --no-reload --set FIPS && \
+    chmod 0755 /etc/greenboot/check/required.d/50_lantern_check.sh /usr/bin/lantern_mode.sh && \
+    systemctl enable microshift microshift-make-rshared NetworkManager && \
+    firewall-offline-cmd --zone=trusted --add-source=10.42.0.0/16 && \
+    firewall-offline-cmd --zone=trusted --add-source=169.254.169.1
+
+# ---------------------------------------------------------------------------------------------------
+# 5. Assertions. The build fails here rather than at first boot if anything above silently did nothing.
+# ---------------------------------------------------------------------------------------------------
+RUN set -e; \
+    echo "== packages";  rpm -q microshift microshift-greenboot iwl7260-firmware NetworkManager-wifi wpa_supplicant wireless-regdb iw git-core usbutils; \
+    echo "== AX200 firmware"; ls /usr/lib/firmware/iwlwifi-cc-a0-*.ucode* | head -3; \
+    echo "== iwlwifi module"; find /usr/lib/modules -name 'iwlwifi.ko*' | grep -q . && echo present; \
+    echo "== USB camera driver"; find /usr/lib/modules -name 'uvcvideo.ko*' | grep -q . && echo present; \
+    echo "== USB serial drivers (informational: XBee adapter / spectrometer)"; \
+        for m in ftdi_sio cp210x ch341 cdc_acm; do \
+            find /usr/lib/modules -name "$m.ko*" | grep -q . && echo "  $m present" || echo "  $m MISSING"; done; \
+    echo "== podman (runs the ONNX export on the node)"; command -v podman; \
+    echo "== crypto policy"; test "$(update-crypto-policies --show)" = FIPS; \
+    echo "== kargs";       grep -q 'fips=1' /usr/lib/bootc/kargs.d/01-fips.toml; \
+    echo "== units";       systemctl is-enabled microshift microshift-make-rshared; \
+    echo "== unit file not empty"; test -s /etc/systemd/system/microshift-make-rshared.service; \
+    echo "== greenboot";   test -x /etc/greenboot/check/required.d/50_lantern_check.sh; \
+    echo "== udev";        test -s /etc/udev/rules.d/99-lantern.rules; \
+    echo "== manifests";   test -s /etc/microshift/manifests/kustomization.yaml; \
+                           grep -q 'lantern-node.yaml' /etc/microshift/manifests/kustomization.yaml; \
+    echo "== lantern settings"; test -s /etc/lantern/lantern.env; test -x /usr/bin/lantern_mode.sh; \
+    echo "== repo snapshot"; test -d /usr/share/lantern/repo/.git; \
+                           test -x /usr/share/lantern/repo/node/export/build_onnx.sh; \
+                           cat /usr/share/lantern/BUILD_COMMIT; \
+    echo "== no leftover rhsm identity"; test ! -e /etc/pki/consumer/cert.pem; \
+    echo "== bootc lint";  bootc container lint
+
+LABEL org.opencontainers.image.title="lantern-node" \
+      org.opencontainers.image.description="Shadow Lantern DDIL node: RHEL 9.8 image mode on JetPack, MicroShift ${OCP_VER}, FIPS, AX200 Wi-Fi, git + repo snapshot" \
+      io.lantern.base="${BASE}"

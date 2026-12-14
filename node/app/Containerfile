@@ -1,0 +1,27 @@
+# lantern-app: one image, three jobs. The pod runs it once per program with a
+# different command, so the Python dependencies are built and pulled once.
+#
+# Build context = repo root. Expects in node/app/:
+#   lantern_ood.py lantern_proto.py lantern_fusion.py lantern_comms.py
+#   dinov2_small.onnx        (exported in the workbench; never changes)
+#
+#   sudo podman build -t quay.io/rh-ee-soanders/lantern-app:0.1 -f node/app/Containerfile .
+#   sudo podman push quay.io/rh-ee-soanders/lantern-app:0.1
+FROM registry.access.redhat.com/ubi9/python-311
+
+USER 0
+# numpy, opencv (headless: no display libraries), onnxruntime : scoring
+# pyserial : XBee and spectrometer serial      kafka-python : IP link to the ground station
+RUN pip install --no-cache-dir numpy opencv-python-headless onnxruntime pyserial kafka-python
+
+WORKDIR /opt/lantern
+COPY node/app/lantern_ood.py node/app/lantern_proto.py \
+     node/app/lantern_fusion.py node/app/lantern_comms.py ./
+COPY node/app/dinov2_small.onnx ./
+
+# Print logs straight away so `oc logs` shows them.
+ENV PYTHONUNBUFFERED=1 \
+    LANTERN_ENV_FILE=/etc/lantern/lantern.env
+
+# Fail the build, not the first boot, if a dependency is missing on aarch64.
+RUN python3 -c "import cv2, numpy, onnxruntime, serial, kafka; import lantern_fusion, lantern_comms"

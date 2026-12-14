@@ -1,0 +1,25 @@
+# lantern-onnx-export: a throwaway builder. Run it once to produce
+# dinov2_small.onnx; it is never deployed to the node.
+# PyTorch stays in here, so the node image only needs onnxruntime.
+#
+# Build context = repo root. Use node/export/build_onnx.sh, which builds this,
+# runs it, and leaves the file in node/app/.
+FROM registry.access.redhat.com/ubi9/python-311
+
+USER 0
+# CPU-only PyTorch: the export needs no GPU, and this build is a fraction of the size.
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu && \
+    pip install --no-cache-dir transformers huggingface_hub onnx onnxruntime \
+        numpy opencv-python-headless
+
+WORKDIR /work
+# lantern_ood.py comes from node/app so the export is checked with the exact
+# preprocessing code the node will run.
+COPY node/export/export_onnx.py node/app/lantern_ood.py ./
+
+ENV PYTHONUNBUFFERED=1
+# /out is node/app on the host; /work/models is a cache volume so the 88 MB
+# download happens once.
+ENTRYPOINT ["python3", "export_onnx.py", \
+            "--model-dir", "/work/models/dinov2-small", \
+            "--out", "/out/dinov2_small.onnx"]
