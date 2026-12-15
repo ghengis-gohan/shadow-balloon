@@ -52,7 +52,7 @@ RUN --mount=type=secret,id=rhsm_org --mount=type=secret,id=rhsm_key \
     dnf install -y \
         microshift microshift-greenboot \
         iwl7260-firmware NetworkManager-wifi wpa_supplicant wireless-regdb iw NetworkManager-tui \
-        git-core usbutils && \
+        git-core git usbutils && \
     dnf clean all && rm -rf /var/cache/dnf /var/lib/dnf/history* ; \
     subscription-manager unregister ; subscription-manager clean
 
@@ -70,8 +70,8 @@ RUN --mount=type=secret,id=rhsm_org --mount=type=secret,id=rhsm_key \
 #      usr/lib/tmpfiles.d/lantern.conf                        creates /var/telemetry at boot (bootc-clean way)
 #      usr/lib/tmpfiles.d/lantern-app.conf                    creates /var/lib/lantern (model + reference bank)
 # ---------------------------------------------------------------------------------------------------
-COPY os/files/ /
-COPY manifests/ /etc/microshift/manifests/
+COPY node/os/files/ /
+COPY /node/manifests/ /etc/microshift/manifests/
 
 # ---------------------------------------------------------------------------------------------------
 # 3. The repo, cloned from the build context's own .git. No network and no credentials in the build,

@@ -1,0 +1,42 @@
+# Lantern node kickstart — TEMPLATE. make-config.sh fills the three placeholders (pull secret, password hash,
+# ssh key) into rendered/lantern.ks and inlines that into config.toml for bootc-image-builder.
+#
+# No `ostreecontainer` line: bootc-image-builder embeds the container in the ISO and adds that command itself.
+# Everything here runs unattended; the only interactive fallback is removing the `ignoredisk` line.
+
+text
+lang en_US.UTF-8
+keyboard us
+timezone UTC --utc
+network --bootproto=dhcp --device=link --activate --hostname=lantern-node
+
+# Target disk. Orin Nano dev kit: NVMe = nvme0n1, microSD = mmcblk1. Remove this line to be asked.
+ignoredisk --only-use=nvme0n1
+zerombr
+clearpart --all --initlabel --disklabel=gpt
+reqpart --add-boot
+part / --grow --fstype xfs
+
+# Demo node: no host firewall (hostNetwork pods on :8081, UDP 5005; MicroShift's own zones are configured in the image).
+firewall --disabled
+services --enabled=sshd
+
+user --name=goose --groups=wheel --iscrypted --password=__PW_HASH__
+sshkey --username=goose "__SSH_KEY__"
+rootpw --iscrypted locked
+
+%post --log=/root/ks-post.log
+set -e
+# Pull secret for MicroShift (crio) AND for bootc upgrade/switch from Quay (ostree auth). Same JSON, two readers.
+mkdir -p /etc/crio /etc/ostree
+cat > /etc/crio/openshift-pull-secret <<'PS'
+__PULL_SECRET__
+PS
+chmod 0600 /etc/crio/openshift-pull-secret
+cp /etc/crio/openshift-pull-secret /etc/ostree/auth.json
+chmod 0600 /etc/ostree/auth.json
+mkdir -p /var/telemetry
+echo "lantern kickstart %post done" >> /root/ks-post.log
+%end
+
+reboot

@@ -1,27 +1,17 @@
 # Shadow Lantern node workload: one pod, one container per program.
 # One pod because the programs talk over 127.0.0.1 (UDP 5005 and 5006), and
 # containers in a pod share that loopback. Separate pods would not.
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: lantern
-  labels:
-    pod-security.kubernetes.io/enforce: privileged
-    pod-security.kubernetes.io/audit: privileged
-    pod-security.kubernetes.io/warn: privileged
----
+# The namespace itself is in namespace.yaml.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: lantern
-  namespace: lantern
 ---
 # Lets the pod run privileged, which it needs to open the camera and serial devices.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: lantern-privileged
-  namespace: lantern
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
@@ -35,11 +25,11 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: lantern-node
-  namespace: lantern
+  labels: {app: lantern-node}
 spec:
   replicas: 1
   strategy:
-    type: Recreate            # two copies cannot share one camera or one radio
+    type: Recreate            # two copies cannot share one camera, radio or serial port
   selector:
     matchLabels: {app: lantern-node}
   template:
@@ -47,12 +37,40 @@ spec:
       labels: {app: lantern-node}
     spec:
       serviceAccountName: lantern
+      hostNetwork: true       # carried over from the spectral deployment: :8081 health
+                              # endpoint on the LAN, and a direct route to the ground station
+      terminationGracePeriodSeconds: 5
       containers:
+        # Spectrometer reader -> UDP 127.0.0.1:5005
+        - name: spectral
+          image: quay.io/rh-ee-soanders/lantern-spectral:0.1
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef: {name: spectral-config}
+          securityContext: {privileged: true, runAsUser: 0}
+          volumeMounts:
+            - {name: dev, mountPath: /host/dev}
+            - {name: telemetry, mountPath: /var/telemetry}
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8081}
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8081}
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 512Mi}
+
+        # Camera (or demo frame) + spectro reading -> threat level -> UDP 127.0.0.1:5006
         - name: fusion
           image: quay.io/rh-ee-soanders/lantern-app:0.1
           imagePullPolicy: IfNotPresent
           command: ["python3", "lantern_fusion.py",
                     "--camera", "/host/dev/video0",
+                    "--model", "/var/lib/lantern/dinov2_small.onnx",
                     "--reference", "/var/lib/lantern/lantern_reference.npz"]
           securityContext: {privileged: true}
           volumeMounts:
@@ -60,6 +78,7 @@ spec:
             - {name: data, mountPath: /var/lib/lantern, readOnly: true}
             - {name: dev, mountPath: /host/dev}
 
+        # Threat level -> ground station: IP link if it answers, otherwise XBee
         - name: comms
           image: quay.io/rh-ee-soanders/lantern-app:0.1
           imagePullPolicy: IfNotPresent
@@ -69,24 +88,18 @@ spec:
             - {name: settings, mountPath: /etc/lantern, readOnly: true}
             - {name: dev, mountPath: /host/dev}
 
-        # Spectrometer reader: move your existing spectral container in here so
-        # it can reach fusion on 127.0.0.1:5005. Fill in its image and command.
-        # - name: spectro
-        #   image: quay.io/rh-ee-soanders/<spectral-app>:<tag>
-        #   command: ["python3", "<reader>.py", "--port", "/host/dev/spectro"]
-        #   securityContext: {privileged: true}
-        #   volumeMounts:
-        #     - {name: dev, mountPath: /host/dev}
-
       volumes:
         # The directory, not the file: lantern_mode.sh replaces the file when it
         # edits it, and a single-file mount would keep showing the old copy.
         - name: settings
           hostPath: {path: /etc/lantern, type: Directory}
-        # Reference bank. Lives on the host so a rebuilt bank needs no new image.
+        # Model and reference bank, built on the node. Fusion waits for both files.
         - name: data
           hostPath: {path: /var/lib/lantern, type: Directory}
-        # All of /dev, so a camera or radio plugged in after start still appears
-        # and a missing device cannot block the pod from starting.
+        # Spectral service's database, dark frame and recorded frames.
+        - name: telemetry
+          hostPath: {path: /var/telemetry, type: DirectoryOrCreate}
+        # All of /dev, so a device plugged in after start still appears and a
+        # missing one cannot block the pod from starting.
         - name: dev
           hostPath: {path: /dev, type: Directory}

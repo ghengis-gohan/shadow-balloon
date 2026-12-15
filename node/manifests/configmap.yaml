@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spectral-config
+data:
+  NODE_ID: "spec-1"
+  # The spectrometer, by stable udev name (see os/files/etc/udev/rules.d/99-lantern.rules).
+  # /host/dev is the node's /dev as mounted into the pod.
+  SPECTRO_SOURCE: "serial:///host/dev/spectro?baud=115200"
+  # Readings go to the fusion container in the same pod, not straight to the ground
+  # station. Fusion decides the threat level; comms owns the WiFi link and the XBee.
+  UPLINK: "udp://127.0.0.1:5005"
+  TELEMETRY_DB: "/var/telemetry/spectral.db"
+  DARK_FILE: "/var/telemetry/dark.npy"
+  RECORD_FILE: "/var/telemetry/frames.txt"      # raw frames for replay + training; empty string disables
+  MATCH_TOL_NM: "8"
+  NOVELTY_THRESHOLD: "0.35"
+  BULK_PERIOD_S: "2"
