@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shadow Lantern Ground Station</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #151b23; --line: #2a3441; --text: #e6edf3; --dim: #8b98a8;
+    --none: #3fb950; --possible: #e3a008; --probable: #f85149; --accent: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.45 ui-sans-serif, system-ui, "Segoe UI", sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+           padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 16px; margin: 0; letter-spacing: .08em; text-transform: uppercase; }
+  header .sp { flex: 1; }
+  .badge { border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px;
+           font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--dim); }
+  .badge b { color: var(--text); }
+  button { font: inherit; cursor: pointer; border-radius: 6px; padding: 7px 12px;
+           background: var(--accent); border: 1px solid var(--accent); color: #04121f; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: wait; }
+  label { color: var(--dim); display: flex; gap: 6px; align-items: center; }
+  main { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(280px, 1fr);
+         gap: 16px; padding: 16px; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+  .panel h2 { font-size: 12px; color: var(--dim); margin: 0 0 10px;
+              letter-spacing: .1em; text-transform: uppercase; font-weight: 600; }
+  #stage { position: relative; background: #000; border-radius: 4px; overflow: hidden; min-height: 220px; }
+  #frame { width: 100%; display: block; }
+  #tiles { position: absolute; inset: 0; display: grid; pointer-events: none; }
+  #tiles div { border: 2px solid var(--possible); color: var(--possible); margin: 2px;
+               font: 600 12px ui-monospace, monospace; padding: 3px 6px; }
+  #live { display: none; padding: 80px 24px; text-align: center; color: var(--dim); }
+  #src { color: var(--dim); font: 12px ui-monospace, monospace; margin-top: 8px; overflow-wrap: anywhere; }
+  #state { font-size: 28px; font-weight: 700; letter-spacing: .04em; padding: 14px;
+           border-radius: 6px; border: 2px solid var(--c); color: var(--c); text-align: center; }
+  #why { margin: 10px 0 0; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 12px 0 0; }
+  dt { color: var(--dim); } dd { margin: 0; font-variant-numeric: tabular-nums; }
+  .side { display: grid; gap: 16px; align-content: start; }
+  #verdict { font-weight: 600; margin-top: 10px; }
+  svg text { fill: var(--dim); font-size: 11px; }
+  #err { color: var(--probable); padding: 0 16px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Shadow Lantern &middot; Ground Station</h1>
+  <span class="badge">Node mode <b id="mode">&ndash;</b></span>
+  <span class="badge">Link <b id="link">&ndash;</b></span>
+  <span class="sp"></span>
+  <label><input type="checkbox" id="auto"> Auto-advance 15 s</label>
+  <button id="next">Next frame</button>
+</header>
+<div id="err" role="alert"></div>
+<main>
+  <section class="panel">
+    <h2>Frame under test</h2>
+    <div id="stage">
+      <img id="frame" alt="Frame the node is scoring">
+      <div id="tiles"></div>
+      <div id="live">Live mode: the node is scoring its own camera.<br>Images are not sent to the ground station.</div>
+    </div>
+    <div id="src"></div>
+  </section>
+  <div class="side">
+    <section class="panel" style="--c: var(--dim)" id="detbox">
+      <h2>Determination from node</h2>
+      <div id="state" aria-live="polite">NO LINK</div>
+      <p id="why">Nothing received from the node yet.</p>
+      <dl>
+        <dt>Camera tag</dt><dd id="tag">&ndash;</dd>
+        <dt>Anomaly score</dt><dd id="score">&ndash;</dd>
+        <dt>Tiles flagged</dt><dd id="ntiles">&ndash;</dd>
+        <dt>Frame id</dt><dd id="fid">&ndash;</dd>
+        <dt>Last message</dt><dd id="age">&ndash;</dd>
+      </dl>
+    </section>
+    <section class="panel">
+      <h2>Spectrometer (from node)</h2>
+      <svg id="spec" viewBox="0 0 460 96" width="100%" role="img" aria-label="Spectral lines"></svg>
+      <div id="verdict">&ndash;</div>
+    </section>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const COLORS = ["var(--none)", "var(--possible)", "var(--probable)"];
+let shown = null, timer = null;
+
+function drawSpec(lines, spec) {
+  const x = nm => 20 + (nm - 350) / 450 * 420;
+  let s = '<line x1="20" y1="70" x2="440" y2="70" stroke="var(--line)"/>';
+  for (const nm of [400, 500, 600, 700, 800])
+    s += `<text x="${x(nm)}" y="90" text-anchor="middle">${nm}</text>`;
+  for (const [name, nm] of Object.entries(lines)) {
+    const on = spec && name === spec.line;
+    const col = on ? (spec.indicator ? "var(--probable)" : "var(--accent)") : "var(--line)";
+    s += `<line x1="${x(nm)}" y1="70" x2="${x(nm)}" y2="${on ? 18 : 52}" stroke="${col}" stroke-width="${on ? 4 : 2}"/>`;
+    s += `<text x="${x(nm)}" y="${on ? 12 : 46}" text-anchor="middle" style="${on ? "fill:var(--text);font-weight:700" : ""}">${name}</text>`;
+  }
+  $("spec").innerHTML = s;
+}
+
+function banner(text, color, why) {
+  $("state").textContent = text; $("detbox").style.setProperty("--c", color); $("why").textContent = why;
+}
+
+async function poll() {
+  try {
+    const s = await (await fetch("api/state")).json();
+    const d = s.det, f = s.frame, stale = !d || s.age > 5;
+    if (f.id === null) { next(); return; }
+    if (f.id !== shown) { $("frame").src = "api/view.jpg?id=" + f.id; shown = f.id; }
+    $("src").textContent = f.source || "";
+    $("mode").textContent = stale ? "–" : d.mode;
+    $("link").textContent = stale ? "none" : d.link;
+    const live = !stale && d.mode === "live";
+    $("frame").style.display = live ? "none" : "block";
+    $("live").style.display = live ? "block" : "none";
+    $("tiles").innerHTML = "";
+    drawSpec(s.lines, stale ? null : d.spectro);
+    if (stale) {
+      banner("NO LINK", "var(--dim)", d ? `Node silent for ${s.age} s.` : "Nothing received from the node yet.");
+      $("verdict").textContent = "–"; $("verdict").style.color = "var(--text)";
+      return;
+    }
+    const sp = d.spectro, match = live || d.frame_id === f.id;
+    if (!match) {
+      banner("AWAITING NODE", "var(--dim)", "The node has not reported on this frame yet.");
+    } else {
+      const obj = d.tag === "none" ? "nothing in view" : `${d.tag} in view`;
+      banner(s.levels[d.level], COLORS[d.level],
+        d.level === 2 ? `${obj}, and ${sp.line} is a threat indicator.` :
+        d.level === 1 ? `${obj}. ${sp.line ? sp.line + " is not a threat indicator." : "No spectral indicator."}` :
+        sp.indicator ? `${obj}. ${sp.line} detected, but no threat object to pair it with.` :
+        `${obj}.`.replace(/^n/, "N"));
+      if (d.flagged && d.grid && !live) {
+        const [rows, cols] = d.grid, t = $("tiles");
+        t.style.gridTemplate = `repeat(${rows}, 1fr) / repeat(${cols}, 1fr)`;
+        for (const [r, c, tag] of d.flagged) {
+          const e = document.createElement("div");
+          e.style.gridArea = `${r + 1} / ${c + 1}`; e.textContent = tag; t.append(e);
+        }
+      }
+    }
+    $("tag").textContent = d.tag;
+    $("score").textContent = d.threshold !== undefined ? `${d.score} (threshold ${d.threshold})` : d.score;
+    $("ntiles").textContent = d.flagged ? `${d.flagged.length} of ${d.grid[0] * d.grid[1]}` : "not sent over XBee";
+    $("fid").textContent = d.frame_id; $("age").textContent = s.age + " s ago";
+    $("verdict").textContent = !sp.line ? "No emission lines detected" :
+      sp.indicator ? `${sp.line}${sp.nm ? " at " + sp.nm + " nm" : ""}: matches a threat indicator`
+                   : `${sp.line}: not a threat indicator`;
+    $("verdict").style.color = sp.indicator ? "var(--probable)" : "var(--text)";
+    $("err").textContent = "";
+  } catch (e) { $("err").textContent = "Ground station not responding: " + e.message; }
+}
+
+async function next() {
+  $("next").disabled = true;
+  try {
+    const r = await (await fetch("api/next")).json();
+    if (r.error) $("err").textContent = r.error;
+  } catch (e) { $("err").textContent = e.message; }
+  $("next").disabled = false;
+}
+$("next").onclick = next;
+$("auto").onchange = e => { clearInterval(timer); if (e.target.checked) timer = setInterval(next, 15000); };
+setInterval(poll, 500); poll();
+</script>
+</body>
+</html>
